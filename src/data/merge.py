@@ -87,8 +87,8 @@ def _fold_name(name: str) -> str:
 def _map_by_name(players: pd.DataFrame, register: pd.DataFrame) -> pd.DataFrame:
     """Map players to register rows that have an MLBAM ID but no FanGraphs ID.
 
-    A match needs the same folded name and an MLB career that overlaps the
-    player's seasons. A name with more than one match stays unmapped.
+    A match needs the same folded name and an MLB career that covers all of
+    the player's seasons. A name with more than one match stays unmapped.
     """
     reg = register[(register["key_mlbam"] > 0) & (register["key_fangraphs"] < 0)]
     reg_names = (reg["name_first"].fillna("") + " " + reg["name_last"].fillna("")).map(
@@ -98,8 +98,8 @@ def _map_by_name(players: pd.DataFrame, register: pd.DataFrame) -> pd.DataFrame:
     for idfg, p in players.groupby("idfg"):
         hits = reg[
             (reg_names == _fold_name(p["name"].iloc[0]))
-            & (reg["mlb_played_first"] <= p["season"].max())
-            & (reg["mlb_played_last"] >= p["season"].min())
+            & (reg["mlb_played_first"] <= p["season"].min())
+            & (reg["mlb_played_last"] >= p["season"].max())
         ]
         if len(hits) == 1:
             rows.append({"idfg": int(idfg), "mlbam_id": int(hits["key_mlbam"].iloc[0])})
@@ -114,10 +114,10 @@ def build_id_map(
 ) -> pd.DataFrame:
     """Build a FanGraphs IDfg → MLBAM ID mapping table.
 
-    Uses pybaseball.playerid_reverse_lookup to map all unique FanGraphs IDs
-    in the batting data to MLBAM IDs used by Statcast. An ID the Chadwick
-    register has no FanGraphs key for yet (common for new debuts) falls back
-    to a unique name match. Results are cached to a Parquet file so
+    Uses pybaseball's Chadwick register, loaded once, to map all unique
+    FanGraphs IDs in the batting data to MLBAM IDs used by Statcast. An ID
+    the register has no FanGraphs key for yet (common for new debuts) falls
+    back to a unique name match. Results are cached to a Parquet file so
     subsequent runs skip the slow network call. New IDs not present in the
     cache are looked up and appended.
 
@@ -165,7 +165,9 @@ def build_id_map(
             "pybaseball is required for ID mapping. Install with: uv sync"
         ) from exc
 
-    id_map = pb.playerid_reverse_lookup(new_ids, key_type="fangraphs")
+    # Same table and filter as playerid_reverse_lookup, loaded once for both lookups.
+    register = pb.chadwick_register()
+    id_map = register[register["key_fangraphs"].isin(new_ids)]
 
     new_result = pd.DataFrame({
         "idfg": pd.to_numeric(id_map["key_fangraphs"], errors="coerce").astype("Int64"),
@@ -174,13 +176,18 @@ def build_id_map(
     new_result = new_result.dropna(subset=["idfg", "mlbam_id"])
     new_result["idfg"] = new_result["idfg"].astype(int)
     new_result["mlbam_id"] = new_result["mlbam_id"].astype(int)
+    # The register writes a missing MLBAM ID as -1, which is not a mapping.
+    new_result = new_result[new_result["mlbam_id"] > 0]
     new_result = new_result.drop_duplicates(subset=["idfg"], keep="first")
 
     # The register can lag months behind on FanGraphs IDs for new debuts.
     missing = set(new_ids) - set(new_result["idfg"])
     unmapped = batting_df[batting_df["idfg"].isin(missing)]
     if not unmapped.empty:
-        by_name = _map_by_name(unmapped, pb.chadwick_register())
+        by_name = _map_by_name(unmapped, register)
+        # An MLBAM ID that is mapped already belongs to another player.
+        taken = set(new_result["mlbam_id"]) | set(cached.get("mlbam_id", []))
+        by_name = by_name[~by_name["mlbam_id"].isin(taken)]
         new_result = pd.concat([new_result, by_name], ignore_index=True)
         hit = unmapped["idfg"].isin(by_name["idfg"])
         if hit.any():

@@ -404,25 +404,22 @@ class TestMergeBattingStatcast:
         assert pd.isna(row2["avg_exit_velocity"])
 
     def test_build_id_map_falls_back_to_unique_name(self, tmp_path, monkeypatch):
-        """IDs the register lacks map by unique name; a shared name stays unmapped."""
+        """Unique names map; a shared name or a career that misses a season does not."""
         register = pd.DataFrame({
-            "name_first": ["Mike", "Carlos", "Luis", "Luis"],
-            "name_last": ["Trout", "Narváez", "Garcia", "Garcia"],
-            "key_mlbam": [545361, 665966, 1, 2],
-            "key_fangraphs": [10155, -1, -1, -1],
-            "mlb_played_first": [2011, 2024, 2020, 2021],
-            "mlb_played_last": [2025, 2025, 2025, 2025],
+            "name_first": ["Mike", "Carlos", "Luis", "Luis", "Sam"],
+            "name_last": ["Trout", "Narváez", "Garcia", "Garcia", "Hill"],
+            "key_mlbam": [545361, 665966, 1, 2, 3],
+            "key_fangraphs": [10155, -1, -1, -1, -1],
+            "mlb_played_first": [2011, 2024, 2020, 2021, 2024],
+            "mlb_played_last": [2025, 2025, 2025, 2025, 2024],
         })
-        fake_pb = SimpleNamespace(
-            playerid_reverse_lookup=lambda ids, key_type: register[
-                register["key_fangraphs"].isin(ids)
-            ],
-            chadwick_register=lambda: register,
-        )
+        fake_pb = SimpleNamespace(chadwick_register=lambda: register)
         batting = pd.DataFrame({
-            "idfg": [10155, 19722, 999],
-            "name": ["Mike Trout", "Carlos Narvaez", "Luis García"],
-            "season": [2025, 2025, 2025],
+            "idfg": [10155, 19722, 999, 777, 777],
+            "name": [
+                "Mike Trout", "Carlos Narvaez", "Luis García", "Sam Hill", "Sam Hill",
+            ],
+            "season": [2025, 2025, 2025, 2023, 2025],
         })
         monkeypatch.setitem(sys.modules, "pybaseball", fake_pb)
         monkeypatch.setattr("src.data.merge._ID_MAP_CACHE", None)
