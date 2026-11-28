@@ -390,13 +390,30 @@ def _score_all_players(
     - ``public``: the players every public system also projects, so public
       systems are compared on identical rows. A year where any requested
       system (``None`` in ``ext_loaded``) lacks projections has no public view.
+
+    A year with no projected players or no MTL predictions has no views.
     """
+    if universe_df.empty:
+        logger.info("  All-players views skipped for %d: no players", eval_year)
+        return {}
+    if model is None or learned_pa is None:
+        # Pooled systems must share rows, so a year without MTL is left out.
+        logger.warning("  All-players views skipped for %d: no MTL", eval_year)
+        return {}
     raw_dir = Path(data_config.get("raw_data_dir", "data/raw"))
     actual_path = raw_dir / f"batting_{eval_year}.parquet"
     if not actual_path.exists():
         logger.warning("  All-players view skipped: %s not found", actual_path)
         return {}
     actual = pd.read_parquet(actual_path, columns=["idfg", *_ALL_PLAYER_STATS])
+    if actual["pa"].min() > 0:
+        # An unfiltered season file lists hundreds of 0-PA players.
+        logger.warning(
+            "  All-players view skipped: %s has no 0-PA players, so it looks "
+            "PA-filtered. Fetch it again with --min-pa 0.",
+            actual_path,
+        )
+        return {}
     actual["idfg"] = actual["idfg"].astype(int)
     idfg = universe_df["idfg"].astype(int)
     y_true = actual.set_index("idfg").reindex(idfg)[_ALL_PLAYER_STATS].fillna(0.0)
@@ -418,19 +435,18 @@ def _score_all_players(
     full = {
         "Naive": universe_df[_ALL_PLAYER_STATS].astype(float).reset_index(drop=True)
     }
-    if model is not None and learned_pa is not None:
-        X_all, _ = extract_xy(universe_df, data_config)
-        rates = model.predict(align_features(X_all, model, mtl_display))
-        marcel_pa = project_pa(universe_df, data_config.get("season_games", {}))
-        for name, pa in [
-            (mtl_display, learned_pa),
-            (f"{mtl_display}-Marcel", marcel_pa),
-        ]:
-            pa = pa.to_numpy(dtype=float)
-            mtl = pd.DataFrame({"pa": pa})
-            for stat in _ALL_PLAYER_STATS[1:]:
-                mtl[stat] = rates[f"target_{stat}"].to_numpy() * pa
-            full[name] = mtl[_ALL_PLAYER_STATS]
+    X_all, _ = extract_xy(universe_df, data_config)
+    rates = model.predict(align_features(X_all, model, mtl_display))
+    marcel_pa = project_pa(universe_df, data_config.get("season_games", {}))
+    for name, pa in [
+        (mtl_display, learned_pa),
+        (f"{mtl_display}-Marcel", marcel_pa),
+    ]:
+        pa = pa.to_numpy(dtype=float)
+        mtl = pd.DataFrame({"pa": pa})
+        for stat in _ALL_PLAYER_STATS[1:]:
+            mtl[stat] = rates[f"target_{stat}"].to_numpy() * pa
+        full[name] = mtl[_ALL_PLAYER_STATS]
     public: dict[str, pd.DataFrame] | None = dict(full)
     for system, lookup in ext_loaded.items():
         display = _SYSTEM_DISPLAY.get(system, system.capitalize())
@@ -814,6 +830,7 @@ def save_benchmark_outputs(
     pd.DataFrame(rows).to_csv(csv_path, index=False)
     logger.info("Saved table → %s", csv_path)
 
+    all_path = out / "benchmark_all_players.csv"
     if pooled_all:
         all_rows = [
             {"view": key, "system": name, "target": t, **pooled[name]["per_target"][t]}
@@ -821,9 +838,11 @@ def save_benchmark_outputs(
             for name in _ordered_systems(set(pooled))
             for t in _ALL_PLAYER_DISPLAY
         ]
-        all_path = out / "benchmark_all_players.csv"
         pd.DataFrame(all_rows).to_csv(all_path, index=False)
         logger.info("Saved all-players table → %s", all_path)
+    else:
+        # A table from an earlier run would not match this report.
+        all_path.unlink(missing_ok=True)
 
     # --- Rankings CSV ---
     ranking_rows = []
