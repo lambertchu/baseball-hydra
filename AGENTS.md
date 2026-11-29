@@ -61,7 +61,7 @@ All targets are predicted as per-PA rates internally. At inference, count stat r
 - **Season boundaries**: regular season only (`game_type == 'R'`). No spring training, postseason, or All-Star data.
 - **Target alignment**: features from year Y predict targets from year Y+1. The feature row for (player, 2024) has target values from (player, 2025).
 - **2020 shortened season (60 games)**: handled via rate-based targets — count targets (HR, R, RBI, SB) are stored as per-PA rates, making them comparable across seasons regardless of length. Raw counting stat features (`hr`, `sb`, `cs`) and their temporal derivatives are excluded from the model (via `exclude_features` in `data.yaml`); their per-PA rate equivalents are used instead. The PA model uses `season_games: {2020: 60}` to scale 2020 PA to 162-game pace and never uses 2020 as a PA label.
-- **Weekly log sources and the 2016-2022 SB defect (fixed 2026-07)**: `batting_week_{year}.parquet` must come from BRef (`fetch_game_logs.py`, per-week retries absorb BRef throttles). The Statcast-derived fallback (`--source statcast`) cannot see mid-PA steals — it ships only ~6% of SB and ~38% of CS — and briefly poisoned 2016-2022 SB features **and** `ros_sb*` targets before those seasons were re-fetched from BRef (SB coverage now ≈ 100%; CS ≈ 81-87% vs FanGraphs is a definitional pickoff-CS gap, not data loss). `validate_weekly_counting_coverage` runs on every snapshot build and warns when any of R/RBI/SB/CS sum to < 80% of local season totals, so a lossy source can no longer reach training silently. The fallback's `--calibrate-season-totals` stays off by default (end-of-season leakage into mid-season rows).
+- **Weekly batting logs** use Baseball Reference date ranges clipped to the first and last regular-season games, including overseas openers and makeup games. The rebuilt 2016–2022 BRef logs recover 99.6–100% of FanGraphs steals on matched players. CS coverage ranges from 81% to 100%. The Statcast fallback can miss mid-PA steals. Fetching from Statcast checks raw PA/R/RBI/SB/CS coverage before optional season-total calibration, which uses end-of-season information and is disabled by default. Snapshot builds reject cached date ranges outside the regular season and warn on matched-player coverage below 80% or above 101% when local season totals are available.
 
 ### 3.3 Output Schema
 
@@ -233,14 +233,14 @@ The project has one production track and two parked in-season experiments: the p
 - Sample weights = `exp(-λΔseason) × √(ros_pa+1)`, mean-normalized — down-weights tiny-denominator rows, up-weights longer horizons.
 - Preseason features are joined from `merged_batter_data.parquet` on `(mlbam_id, season)`; `team_stats` is **disabled** by default because the stored values are end-of-season totals and would leak future info into mid-season rows.
 - Config: `configs/mtl_ros.yaml`.
-- **Status**: parked, but close — on the BRef-clean backfill (~54-72k training cutoffs per eval year) the pooled 2023-2025 pinball gap to shrinkage is **+0.8% at 50 PA / +2.1% at 100 / +3.0% at 200 / +1.5% at 400** (was +7% on the defective SB data), with a first outright win on eval-2023 at 100 PA. The gate requires beating shrinkage on pooled quantile loss, which it still does at no checkpoint, so shrinkage remains the production ROS system.
+- **Status**: Phase 2 remains parked. On the 2023–2025 regular-season benchmark its pooled pinball gap relative to shrinkage was +1.7% at 50 PA, +2.7% at 100 PA, +3.0% at 200 PA, -0.3% at 400 PA. Phase 2 has lower pooled pinball loss at 400 PA. Shrinkage leads at 50, 100, and 200 PA. See §7.3 for matched-year results.
 
 ### 5.3 Phase 3 ROS GRU — `src/models/ros/` (sequential, parked)
 
 - Three per-week feature encoders (mechanics / plate discipline / outcome, 27 `seq_*` columns from `*_week` snapshot data) → 1-layer GRU(128) → precision-weighted blend with a frozen Phase 2 seed_0 base, reusing its quantile decoder. Config: `configs/ros.yaml` (includes a `min_snapshot_years: 7` backfill gate).
 - **Status: parked — decisively fails its gate** (needed ≥3% better pooled pinball than Phase 2 + improved calibration). Pooled 2023-2024, measured pre-SB-fix and not re-benchmarked since: **+19% pinball vs Phase 2 at 100 PA, +28% at 200 PA, +27-38% vs shrinkage**, worst PIT calibration (max coverage deviation 0.61), and still worse than Phase 2 with the (then-defective, §3.2) SB task excluded. Error grows with the season (mean RMSE 0.034→0.053 from 50→400 PA) — the recurrent path hurts at this data scale, as the plan's risk table predicted.
 - **Not active anywhere by default**: `benchmark_ros.py` excludes `phase3` from its default `--include`; `generate_ros_projections.py` defaults to `--model phase2`; nothing in the production shrinkage path touches it.
-- **To reactivate**: `uv run python scripts/benchmark_ros.py --years 2023 2024 2025 --retrain --include persist_observed frozen_preseason marcel_blend shrinkage phase2 phase3` (benchmark), `uv run python scripts/generate_ros_projections.py --year 2026 --model phase3` (projections), or `uv run python -m src.models.ros.train --config configs/ros.yaml` (standalone). Trained per-year ensembles are cached under `data/reports/benchmark_ros/phase3/`. Fix the SB backfill defect (§3.2) before any retry.
+- **To reactivate**: `uv run python scripts/benchmark_ros.py --years 2023 2024 2025 --retrain --include persist_observed frozen_preseason marcel_blend shrinkage phase2 phase3` (benchmark), `uv run python scripts/generate_ros_projections.py --year 2026 --model phase3` (projections), or `uv run python -m src.models.ros.train --config configs/ros.yaml` (standalone). Trained per-year ensembles are cached under `data/reports/benchmark_ros/phase3/`. For older local caches, follow the [historical snapshot refresh](README.md#refreshing-older-ros-caches) before retraining.
 
 ---
 
@@ -279,8 +279,8 @@ Every evaluation run must be compared against the **naive persistence** baseline
 
 Preseason pipeline is shipped end-to-end: data ingestion, feature engineering, MTL model, holdout/backtest evaluation, 2026 predictions, and public projection benchmarking. The in-season ROS (rest-of-season) pipeline completed all three planned phases; only Phase 1 is production:
 
-- **Phase 1 (production)** — weekly snapshot data layer, ROS evaluation harness, and a closed-form Bayesian shrinkage baseline that blends the preseason MTL prior with observed year-to-date counts. Wins every PA checkpoint (see §7.3).
-- **Phase 2 (parked)** — quantile-head MTL with in-season features, PA-remaining auxiliary head, walk-forward retraining, and multi-seed ensemble. On the BRef-clean backfill it closes to **+0.8-3.0% pooled pinball vs shrinkage** (2023-2025) but beats it at no checkpoint, so the gate stays unmet. See §5.2.
+- **Phase 1 (production)** — weekly snapshot data layer, ROS evaluation harness, and a closed-form Bayesian shrinkage baseline that blends the preseason MTL prior with observed year-to-date counts. See §7.3 for the regular-season evaluation.
+- **Phase 2 (parked)** — quantile-head MTL with in-season features, PA-remaining auxiliary head, walk-forward retraining, and multi-seed ensemble. Phase 2 has lower pooled pinball loss at 400 PA. Shrinkage leads at 50, 100, and 200 PA. See §5.2.
 - **Phase 3 (parked)** — sequential GRU over weekly features on a frozen Phase 2 base. **Decisively fails its gate** (+19-28% pooled pinball vs Phase 2, worst calibration; measured pre-SB-fix). Not active in any default path; see §5.3 for the verdict and reactivation commands.
 
 ### 7.1 What Was Built
@@ -294,7 +294,7 @@ Preseason pipeline is shipped end-to-end: data ingestion, feature engineering, M
 | **Evaluation**             | `src/eval/metrics.py`, `report.py`, `plots.py`, `pa_projection.py` | RMSE/MAE/R²/MAPE, naive baseline comparison, calibration/residual plots, learned PA projection (rate → count)                                                         |
 | **Projection & Benchmark** | `scripts/generate_projections.py`, `benchmark_vs_public.py` | 2026 projections with ensemble, multi-year rolling benchmark vs public projections                                                                                          |
 | **Public Projections**     | `src/data/fetch_projections.py`                             | Fetch Steamer/ZiPS/The Bat/The Bat X from FanGraphs API, merge with our projections for side-by-side comparison                                                             |
-| **Weekly Snapshot Layer**  | `src/data/fetch_game_logs.py`, `build_snapshots.py`, `fetch_statcast.py` (`_aggregate_batter_statcast_weekly`), `rate_helpers.py` | Per-(player, ISO-week) BRef batting logs (per-week retries for BRef throttles) + Statcast BBE aggregates → weekly snapshots with `*_week`, `*_ytd`, `trail4w_*`, and `ros_*` columns. Raw Statcast retains `game_date`. Shared `obp_slg` / `safe_div` primitives in `rate_helpers.py` keep the ytd and trail4w rate formulas from drifting. Every build runs `validate_weekly_counting_coverage` against local season totals (§3.2). A Statcast-derived fallback (`--source statcast`) exists for BRef-less environments — accurate for PA/AB/H/HR/BB/SO, ~4% low on R/RBI, but undercounts SB/CS badly (§3.2); all of 2016-2022 is BRef-sourced as of 2026-07. |
+| **Weekly Snapshot Layer**  | `src/data/fetch_game_logs.py`, `build_snapshots.py`, `fetch_statcast.py` (`_aggregate_batter_statcast_weekly`), `rate_helpers.py` | Per-(player, ISO-week) BRef batting logs (per-week retries for BRef throttles) + Statcast BBE aggregates → weekly snapshots with `*_week`, `*_ytd`, `trail4w_*`, and `ros_*` columns. Raw Statcast retains `game_date`. Shared `obp_slg` / `safe_div` primitives in `rate_helpers.py` keep the ytd and trail4w rate formulas from drifting. Every build runs `validate_weekly_counting_coverage` against local season totals (§3.2). A Statcast-derived fallback (`--source statcast`) exists for BRef-less environments — accurate for PA/AB/H/HR/BB/SO, ~4% low on R/RBI, but undercounts SB/CS badly (§3.2); the historical benchmark uses BRef weekly batting for 2016–2025. |
 | **ROS Evaluation Harness** | `src/eval/ros_metrics.py`, `scripts/benchmark_ros.py`       | Pinball loss, PIT coverage, PA-checkpoint row selection, plus a rolling ROS benchmark at 50/100/200/400 PA checkpoints across five baselines (point + distributional).     |
 | **ROS Baselines**          | `src/models/baselines/shrinkage.py`                         | Four point/quantile baselines available via the benchmark: `persist_observed`, `frozen_preseason`, `marcel_blend`, and `shrinkage` — a closed-form Beta-Binomial posterior with per-stat pseudocount τ₀ (stabilisation-based defaults, optionally fit via `fit_tau_per_stat` using leave-one-year-out cross-fitting across the eval years to prevent leakage). `shrinkage_posterior_quantiles` also emits Beta-CDF quantile arrays for pinball / PIT. |
 | **In-Season Features (Phase 2)** | `src/features/in_season.py`                           | 24-column in-season feature matrix derived from weekly snapshots: 10 ytd passthroughs + 10 trail4w rates + `week_index` + `pa_fraction` + 2 IL stubs. Registered under `FeatureGroup.IN_SEASON` (opt-in). Shares the `obp_slg` / `safe_div` primitives with `build_snapshots` so the formulas cannot drift. |
@@ -350,18 +350,22 @@ Public-overlap view, pooled RMSE across 2022-2025 (1,111 player-seasons, 40 with
 
 The learned PA model beats Marcel on every stat. MTL now beats Steamer on HR, R and RBI, and trails it on PA and SB. Add `--years 2022 2023 2024 2025 2026` to score 2026 (needs `batting_2026.parquet`). Output: `benchmark_all_players.csv` (`view` column) and the `all_players` key in `benchmark_report.json`.
 
-**ROS (rest-of-season)** — pooled mean RMSE across 2023-2025 weekly snapshots at each PA checkpoint (902 players at 50 PA), with Phase 2 trained on the BRef-clean 2016-2022 backfill (all systems scored on identical rows):
+**ROS (rest-of-season)**
 
-| PA checkpoint | PersistObs | FrozenPre | MarcelBlend | **Shrinkage (prod)** | Phase2 |
-| ------------- | ---------- | --------- | ----------- | -------------------- | ------ |
-| 50            | 0.0591     | 0.0309    | 0.0313      | **0.0307**           | 0.0310 |
-| 100           | 0.0481     | 0.0312    | 0.0322      | **0.0312**           | 0.0318 |
-| 200           | 0.0418     | 0.0340    | 0.0346      | **0.0337**           | 0.0351 |
-| 400           | 0.0414     | 0.0386    | 0.0387      | **0.0380**           | 0.0401 |
+Pooled mean RMSE on regular-season 2023–2025 targets. Each system scored the same player-seasons at each checkpoint.
 
-Mean pinball (quantile loss) at 50/100/200/400 PA: shrinkage **0.0076/0.0079/0.0088/0.0106**, Phase 2 0.0077/0.0081/0.0091/0.0107.
+| PA checkpoint | Player-seasons | PersistObs | FrozenPre | MarcelBlend | Shrinkage (prod) | Phase 2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 910 | 0.0589 | 0.0309 | 0.0313 | 0.0307 | 0.0312 |
+| 100 | 849 | 0.0483 | 0.0315 | 0.0325 | 0.0315 | 0.0323 |
+| 200 | 733 | 0.0418 | 0.0343 | 0.0347 | 0.0339 | 0.0354 |
+| 400 | 432 | 0.0418 | 0.0388 | 0.0390 | 0.0384 | 0.0400 |
 
-Shrinkage wins every checkpoint on quantile loss (and on RMSE, bar a dead heat with frozen-preseason at 100 PA). The SB data fix cut Phase 2's pooled pinball gap from +7% to **+0.8-3.0%** — including a first outright win on eval-2023 at 100 PA (-1.2%) and SB RMSE recovering from 0.0251 to 0.0145 on that year — but Phase 2 still beats shrinkage at no pooled checkpoint, so its gate stays unmet and it remains parked. Phase 3 was last benchmarked before the SB fix (pooled 2023-2024): +19-28% pinball vs Phase 2, worst PIT calibration (max coverage deviation 0.61) — decisively failed its gate and has not been re-benchmarked since; reactivation steps in §5.3.
+Mean pinball loss at 50 / 100 / 200 / 400 PA was **0.00764 / 0.00801 / 0.00888 / 0.01067** for shrinkage and **0.00777 / 0.00823 / 0.00915 / 0.01064** for Phase 2.
+
+At **100 PA on 2023–2024**, Phase 2’s pinball gap to shrinkage was **+1.6%** over 569 player-seasons. The previous BRef-trained checkpoints scored **+0.6%** on the same rows. [Matched comparison by checkpoint](data/reports/ros_regular_season_2023_2025/matched_2023_2024.csv). The historical +7% result used defective SB training inputs and included postseason outcomes in the evaluation labels. These runs changed both inputs and labels, so the historical difference cannot isolate the effect of restoring stolen bases.
+
+Phase 2 has lower pooled pinball loss at 400 PA. Shrinkage leads at 50, 100, and 200 PA. Shrinkage remains in production. The archived [benchmark report](data/reports/ros_regular_season_2023_2025/benchmark_ros_report.json) includes per-target errors and quantile calibration. Phase 3’s last evaluation predates these corrections (§5.3).
 
 ### 7.4 CLI Reference
 

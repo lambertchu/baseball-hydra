@@ -28,16 +28,16 @@ Benchmarked over 1,063 player-seasons with 200+ PA (2022-2025, rolling retrain):
 
 ### How the ROS pipeline stacks up
 
-Pooled mean RMSE across 2023-2025 weekly snapshots at each PA checkpoint (Phase 2 trained on BRef-sourced 2016-2022 backfill):
+Pooled mean RMSE on regular-season 2023–2025 targets. Each system scored the same player-seasons at each checkpoint.
 
-| PA checkpoint | PersistObs | FrozenPre | MarcelBlend | **Shrinkage (prod)** | Phase2 (parked) |
-| ------------- | ---------- | --------- | ----------- | -------------------- | --------------- |
-| 50            | 0.0591     | 0.0309    | 0.0313      | **0.0307**           | 0.0310          |
-| 100           | 0.0481     | 0.0312    | 0.0322      | **0.0312**           | 0.0318          |
-| 200           | 0.0418     | 0.0340    | 0.0346      | **0.0337**           | 0.0351          |
-| 400           | 0.0414     | 0.0386    | 0.0387      | **0.0380**           | 0.0401          |
+| PA checkpoint | Player-seasons | PersistObs | FrozenPre | MarcelBlend | Shrinkage (prod) | Phase 2 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 910 | 0.0589 | 0.0309 | 0.0313 | 0.0307 | 0.0312 |
+| 100 | 849 | 0.0483 | 0.0315 | 0.0325 | 0.0315 | 0.0323 |
+| 200 | 733 | 0.0418 | 0.0343 | 0.0347 | 0.0339 | 0.0354 |
+| 400 | 432 | 0.0418 | 0.0388 | 0.0390 | 0.0384 | 0.0400 |
 
-The closed-form Bayesian shrinkage baseline wins every checkpoint on quantile loss. Two neural challengers are fully implemented and tested but parked after failing their go/no-go gates: the Phase 2 quantile-head MTL (`src/models/mtl_ros/`, now within +0.8-3.0% pooled pinball of shrinkage after the 2016-2022 SB data fix, but never ahead) and the Phase 3 sequential GRU (`src/models/ros/`, +19-28% pinball vs Phase 2 with the worst calibration, measured pre-fix). Both are opt-in only; see `CLAUDE.md` §5.3 and §7.3 for details and reactivation commands.
+Shrinkage remains in production. Phase 2 had 1.7%, 2.7%, and 3.0% higher pooled pinball loss at 50, 100, and 200 PA. Its loss was 0.3% lower at 400 PA. Phase 3’s last evaluation predates the data corrections. See [AGENTS.md §7.3](AGENTS.md#73-benchmark-results) for the 2023–2024 comparison and the [benchmark report](data/reports/ros_regular_season_2023_2025/benchmark_ros_report.json) for per-target scores.
 
 ## Prerequisites
 
@@ -89,6 +89,24 @@ uv run python scripts/generate_ros_projections.py --year 2026 --model phase3    
 The training scripts handle feature engineering, train/val/test splitting, model training,
 and evaluation automatically. Each prints a per-target metrics table and comparison against
 the naive persistence baseline (Y+1 = Y).
+
+### Refreshing older ROS caches
+
+Weekly logs, snapshots, and trained model caches are local files. For an existing checkout with the older 2016–2025 logs, force a BRef refresh before rebuilding snapshots. For Statcast caches created with the old season dates, refresh the affected raw files and their weekly aggregates. The 2024 range includes the September 30 makeup doubleheader.
+
+```bash
+uv run python -m src.data.fetch_game_logs --seasons 2016-2025 --source bref --force
+uv run python -m src.data.fetch_raw_statcast --seasons 2019 2024 2025 --force
+uv run python - <<'PYTHON'
+from src.data.fetch_statcast import fetch_statcast_weekly
+for year in (2019, 2024, 2025):
+    fetch_statcast_weekly(year, force=True)
+PYTHON
+uv run python -m src.data.build_snapshots --seasons 2016-2025
+uv run python scripts/benchmark_ros.py --years 2023 2024 2025 --retrain
+```
+
+For a 2026 cache that starts on March 26, repeat the data refresh for 2026 to include the March 25 opener.
 
 ## Data Sources
 
