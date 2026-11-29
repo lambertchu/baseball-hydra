@@ -410,6 +410,14 @@ class TestLoadWeeklySnapshots:
         with pytest.raises(FileNotFoundError, match="build_snapshots"):
             br.load_weekly_snapshots([2099], raw_dir=tmp_path)
 
+    def test_postseason_cache_cannot_be_scored_or_used_for_training(self, tmp_path):
+        path = tmp_path / "weekly_snapshots_2023.parquet"
+        pd.DataFrame({"week_end_date": [pd.Timestamp("2023-11-05")]}).to_parquet(path)
+        with pytest.raises(ValueError, match="--seasons 2023 --force"):
+            br.load_weekly_snapshots([2023], raw_dir=tmp_path)
+        with pytest.raises(ValueError, match="--seasons 2023 --force"):
+            br._phase2_training_snapshots_for_year(2024, tmp_path)
+
     def test_concatenates_years(self, tmp_path):
         df_a = pd.DataFrame({"mlbam_id": [1], "season": [2023], "pa_ytd": [100]})
         df_b = pd.DataFrame({"mlbam_id": [2], "season": [2024], "pa_ytd": [200]})

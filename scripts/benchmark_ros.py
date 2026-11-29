@@ -46,6 +46,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.data.build_snapshots import read_regular_season_weeks
 from src.data.splits import get_production_data
 from src.eval.metrics import compute_metrics
 from src.eval.plots import plot_pit_histogram
@@ -137,7 +138,7 @@ def load_weekly_snapshots(
             raise FileNotFoundError(
                 f"{path} missing. Run: uv run python -m src.data.build_snapshots --seasons {y}"
             )
-        df = pd.read_parquet(path)
+        df = read_regular_season_weeks(path, y)
         frames.append(df)
         logger.info("Loaded %s (%d rows)", path, len(df))
     return pd.concat(frames, ignore_index=True)
@@ -289,7 +290,7 @@ def _phase2_training_snapshots_for_year(
         except ValueError:
             continue
         if year < eval_year:
-            frames.append(pd.read_parquet(path))
+            frames.append(read_regular_season_weeks(path, year))
     if not frames:
         raise FileNotFoundError(
             f"phase2 baseline requires weekly snapshots at "

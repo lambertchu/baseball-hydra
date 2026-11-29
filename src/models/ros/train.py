@@ -10,6 +10,7 @@ from typing import Sequence
 import pandas as pd
 import yaml
 
+from src.data.build_snapshots import read_regular_season_weeks
 from src.eval.ros_metrics import ROS_RATE_TARGETS
 from src.features.in_season import compute_in_season_features
 from src.features.registry import PLAYER_SEASON_KEY
@@ -64,7 +65,7 @@ def _load_snapshots_from_paths(
                 "uv run python -m src.data.fetch_raw_statcast --seasons 2016-2022 && "
                 "uv run python -m src.data.build_snapshots --seasons 2016-2022"
             )
-        frames.append(pd.read_parquet(path))
+        frames.append(read_regular_season_weeks(path, year))
     if not frames:
         raise ValueError("No weekly snapshots loaded.")
     return pd.concat(frames, ignore_index=True)

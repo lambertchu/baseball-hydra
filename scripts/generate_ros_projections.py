@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.data.build_snapshots import read_regular_season_weeks
 from src.features.in_season import compute_in_season_features
 from src.features.registry import PLAYER_SEASON_KEY, FeatureGroup
 from src.models.baselines.shrinkage import ROS_RATE_TARGETS
@@ -49,7 +50,7 @@ def _load_historical_snapshots(raw_dir: Path, year: int) -> pd.DataFrame:
         except ValueError:
             continue
         if y < year:
-            frames.append(pd.read_parquet(path))
+            frames.append(read_regular_season_weeks(path, y))
     if not frames:
         raise FileNotFoundError(
             f"No historical snapshots for years < {year} at {raw_dir}"
@@ -221,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Current-year snapshot missing at {snap_path}; "
             f"run: python -m src.data.build_snapshots --seasons {args.year}"
         )
-    current = pd.read_parquet(snap_path)
+    current = read_regular_season_weeks(snap_path, args.year)
     latest = _latest_row_per_player(current)
     logger.info("Latest-week rows for %d: %d players", args.year, len(latest))
 

@@ -118,8 +118,8 @@ def _make_weekly_batting_row(
         "level": "Maj",
         "iso_year": iso_year,
         "iso_week": iso_week,
-        "week_start_date": pd.Timestamp(week_start or date(iso_year, 1, 1)),
-        "week_end_date": pd.Timestamp(week_start or date(iso_year, 1, 1)),
+        "week_start_date": pd.Timestamp(week_start or date.fromisocalendar(iso_year, iso_week, 1)),
+        "week_end_date": pd.Timestamp(week_start or date.fromisocalendar(iso_year, iso_week, 1)),
         "season": season if season is not None else iso_year,
         "pa": pa, "ab": ab, "h": h,
         "doubles": doubles, "triples": triples, "hr": hr,
@@ -372,7 +372,7 @@ class TestStatcastWeeklyBattingFallback:
         assert weekly.loc[0, "cs"] == 0
 
     def test_fetch_can_optionally_calibrate_season_totals(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, caplog
     ):
         raw = pd.DataFrame([
             _make_statcast_pa_row(
@@ -410,6 +410,7 @@ class TestStatcastWeeklyBattingFallback:
 
         assert weekly.loc[0, "r"] == 10
         assert weekly.loc[0, "rbi"] == 10
+        assert "weekly 'sb' sums to 0%" in caplog.text
         assert weekly.loc[0, "sb"] == 5
         assert weekly.loc[0, "cs"] == 2
 
@@ -444,6 +445,19 @@ class TestIsoWeeksInSeason:
         for _, _, wstart, wend in weeks:
             assert wstart.weekday() == 0
             assert (wend - wstart).days == 6
+
+    @pytest.mark.parametrize(("year", "first", "last"), [
+        (2019, "2019-03-20", "2019-09-29"),  # Tokyo opener
+        (2022, "2022-04-07", "2022-10-05"),  # playoffs in same ISO week
+        (2024, "2024-03-20", "2024-09-30"),  # Mets–Braves makeup doubleheader
+        (2025, "2025-03-18", "2025-09-28"),  # Tokyo opener
+    ])
+    def test_query_dates_cover_only_regular_season(self, year, first, last):
+        weeks = iso_weeks_in_season(year)
+        assert weeks[0][2] == date.fromisoformat(first)
+        assert weeks[-1][3] == date.fromisoformat(last)
+        for previous, following in zip(weeks, weeks[1:]):
+            assert (following[2] - previous[3]).days == 1
 
     def test_real_2024_season(self):
         weeks = iso_weeks_in_season(2024)
@@ -692,6 +706,14 @@ class TestBuildWeeklySnapshotsPipeline:
             assert grp["pa_ytd"].max() == season_pa
             for _, row in grp.iterrows():
                 assert row["pa_ytd"] + row["ros_pa"] == pytest.approx(season_pa)
+
+    def test_cached_mixed_regular_and_postseason_week_requires_refetch(self, tmp_path):
+        row = _make_weekly_batting_row(100, 2022, 40, pa=20)
+        row["week_end_date"] = pd.Timestamp("2022-10-09")
+        pd.DataFrame([row]).to_parquet(tmp_path / "batting_week_2022.parquet")
+        with pytest.raises(ValueError, match="--seasons 2022 --force"):
+            build_weekly_snapshots(2022, raw_dir=tmp_path, out_dir=tmp_path)
+        assert not (tmp_path / "weekly_snapshots_2022.parquet").exists()
 
     def test_min_ytd_pa_filter(self, tmp_path):
         rows = [
@@ -1005,6 +1027,13 @@ class TestValidateWeeklyCountingCoverage:
         warnings = [r for r in caplog.records if "sb" in r.getMessage()]
         assert warnings, "expected a WARNING for the sb column"
         assert "2016" in warnings[0].getMessage()
+
+    def test_excess_coverage_warns(self, caplog):
+        totals = self._totals()
+        totals["sb"] = [200, 200]
+        cov = validate_weekly_counting_coverage(self._weekly(102), totals, season=2023)
+        assert cov["sb"] == pytest.approx(1.02)
+        assert "postseason" in caplog.text
 
     def test_missing_totals_returns_empty(self):
         assert validate_weekly_counting_coverage(

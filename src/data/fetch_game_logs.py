@@ -144,10 +144,8 @@ def iso_weeks_in_season(
 
     Returns
     -------
-    list of (iso_year, iso_week, week_start_mon, week_end_sun) tuples.
-    Monday-anchored ISO weeks fully covering the season span. First and last
-    weeks may extend beyond the season window — callers should not assume a
-    tuple's week_start equals the season's first game date.
+    list of (iso_year, iso_week, query_start, query_end) tuples.
+    The inclusive query dates are clipped to the regular-season window.
     """
     dates = season_dates if season_dates is not None else _SEASON_DATES
     start_s, end_s = dates[year]
@@ -161,7 +159,7 @@ def iso_weeks_in_season(
     while cur <= end:
         week_end = cur + timedelta(days=6)
         iso_year, iso_week, _ = cur.isocalendar()
-        out.append((iso_year, iso_week, cur, week_end))
+        out.append((iso_year, iso_week, max(cur, start), min(week_end, end)))
         cur = cur + timedelta(days=7)
     return out
 
@@ -185,11 +183,6 @@ def _normalize_bref_columns(df: pd.DataFrame) -> pd.DataFrame:
         out["mlbam_id"] = pd.to_numeric(out["mlbam_id"], errors="coerce").astype("Int64")
 
     return out
-
-
-def _iso_week_bounds(iso_year: int, iso_week: int) -> tuple[pd.Timestamp, pd.Timestamp]:
-    start = pd.Timestamp(date.fromisocalendar(int(iso_year), int(iso_week), 1))
-    return start, start + pd.Timedelta(days=6)
 
 
 def _batting_team(row: pd.Series) -> str | None:
@@ -368,12 +361,10 @@ def _aggregate_statcast_batting_weekly(raw: pd.DataFrame, season: int) -> pd.Dat
     )
     weekly["ops"] = weekly["obp"] + weekly["slg"]
     weekly["season"] = int(season)
-    bounds = weekly[["iso_year", "iso_week"]].apply(
-        lambda row: _iso_week_bounds(row["iso_year"], row["iso_week"]),
-        axis=1,
+    bounds = work.groupby(["iso_year", "iso_week"]).game_date.agg(
+        week_start_date="min", week_end_date="max"
     )
-    weekly["week_start_date"] = [b[0] for b in bounds]
-    weekly["week_end_date"] = [b[1] for b in bounds]
+    weekly = weekly.join(bounds, on=["iso_year", "iso_week"])
     weekly["level"] = "Statcast"
     weekly["#days"] = pd.NA
     weekly["age"] = pd.NA
@@ -481,16 +472,17 @@ def validate_weekly_counting_coverage(
     weekly: pd.DataFrame,
     season_totals: pd.DataFrame | None,
     season: int,
-    stats: tuple[str, ...] = ("r", "rbi", "sb", "cs"),
+    stats: tuple[str, ...] = ("pa", "r", "rbi", "sb", "cs"),
     warn_below: float = 0.8,
+    warn_above: float = 1.01,
 ) -> dict[str, float]:
     """Coverage of summed weekly counting stats vs local season totals.
 
     Returns ``{stat: weekly_sum / season_total}`` computed over players
     present in both frames. Coverage far below 1.0 means the weekly source is
     dropping events — the Statcast-derived 2016-2022 backfill carried only
-    ~6% of SB/CS and poisoned Phase 2/3 training targets silently (CLAUDE.md
-    §3.2). Logs a WARNING per stat under ``warn_below``; never raises, and
+    a small fraction of steals and corrupted historical ROS targets (AGENTS.md
+    §3.2). Warns below ``warn_below`` or above ``warn_above``, and
     returns ``{}`` when season totals are unavailable.
     """
     coverage: dict[str, float] = {}
@@ -535,6 +527,12 @@ def validate_weekly_counting_coverage(
                 stat,
                 ratio * 100,
                 warn_below * 100,
+            )
+        elif ratio > warn_above:
+            logger.warning(
+                "%d weekly '%s' sums to %.2f%% of season totals (above %.2f%%); "
+                "check for postseason games or duplicate rows.",
+                season, stat, ratio * 100, warn_above * 100,
             )
     if coverage:
         logger.info(
@@ -608,9 +606,9 @@ def fetch_batter_weekly_stats_from_statcast(
                 on="mlbam_id",
                 how="left",
             )
+    validate_weekly_counting_coverage(weekly, totals, season=year)
     if totals is not None and calibrate_season_totals:
         weekly = _overlay_scaled_season_totals(weekly, totals)
-    validate_weekly_counting_coverage(weekly, totals, season=year)
 
     for col in ("name", "age", "team"):
         if col not in weekly.columns:
