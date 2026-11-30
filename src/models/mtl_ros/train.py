@@ -51,6 +51,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.data.build_snapshots import read_regular_season_weeks
 from src.features.in_season import compute_in_season_features
 from src.features.registry import PLAYER_SEASON_KEY, FeatureGroup, get_feature_names
 from src.models.mtl_ros.dataset import compute_sample_weights
@@ -123,7 +124,7 @@ def _load_snapshots_from_paths(
                 f"Weekly snapshot file {path} missing. "
                 f"Run: uv run python -m src.data.build_snapshots --seasons {year}"
             )
-        frames.append(pd.read_parquet(path))
+        frames.append(read_regular_season_weeks(path, year))
         logger.info("Loaded %s (%d rows)", path, len(frames[-1]))
     if not frames:
         raise ValueError(

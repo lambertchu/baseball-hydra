@@ -30,7 +30,11 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.data.fetch_statcast import _parse_season_tokens, fetch_statcast_weekly
+from src.data.fetch_game_logs import (
+    load_season_batting_totals,
+    validate_weekly_counting_coverage,
+)
+from src.data.fetch_statcast import _SEASON_DATES, _parse_season_tokens, fetch_statcast_weekly
 from src.data.rate_helpers import obp_slg as _obp_slg
 from src.data.rate_helpers import safe_div as _safe_div
 
@@ -158,7 +162,7 @@ def _merge_weekly_sources(
     statcast_wk = statcast_wk.copy()
     statcast_wk["mlbam_id"] = statcast_wk["mlbam_id"].astype("int64")
     # Drop columns the batting side already provides (BRef values are canonical).
-    # Statcast's `week_start_date` is the first-game date in the week, not Monday.
+    # Use the batting source’s dates for the query window.
     redundant = ("season", "week_start_date", "week_end_date")
     statcast_wk = statcast_wk.drop(
         columns=[c for c in redundant if c in statcast_wk.columns]
@@ -297,6 +301,28 @@ def _add_ros_rates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def read_regular_season_weeks(path: Path, year: int) -> pd.DataFrame:
+    """Load weekly counts or derived snapshots, checking their recorded date ranges."""
+    frame = pd.read_parquet(path)
+    if year in _SEASON_DATES:
+        start, end = _SEASON_DATES[year]
+        # An aggregated week can contain both regular-season and playoff games.
+        # Dropping late weeks cannot repair earlier ROS totals in cached snapshots.
+        begins_early = "week_start_date" in frame and (
+            pd.to_datetime(frame["week_start_date"]) < pd.Timestamp(start)
+        ).any()
+        ends_late = "week_end_date" in frame and (
+            pd.to_datetime(frame["week_end_date"]) > pd.Timestamp(end)
+        ).any()
+        if begins_early or ends_late:
+            raise ValueError(
+                f"{path} contains dates outside the regular season ({start} to {end}). "
+                f"Run python -m src.data.fetch_game_logs --seasons {year} --force, "
+                f"then python -m src.data.build_snapshots --seasons {year}."
+            )
+    return frame
+
+
 def build_weekly_snapshots(
     year: int,
     raw_dir: str | Path = "data/raw",
@@ -326,7 +352,15 @@ def build_weekly_snapshots(
             f"{batting_path} missing. Run: python -m src.data.fetch_game_logs "
             f"--seasons {year}"
         )
-    batting_wk = _derive_singles(pd.read_parquet(batting_path))
+    batting_wk = _derive_singles(read_regular_season_weeks(batting_path, year))
+    # Guard against lossy weekly sources feeding training data — the
+    # Statcast-derived 2016-2022 backfill missed most stolen bases and
+    # poisoned Phase 2/3 SB targets without a single warning.
+    validate_weekly_counting_coverage(
+        batting_wk,
+        load_season_batting_totals(year, raw_dir),
+        season=year,
+    )
 
     statcast_path = raw_dir / f"statcast_agg_week_{year}.parquet"
     raw_statcast_path = raw_dir / f"statcast_raw_{year}.parquet"
